@@ -268,6 +268,7 @@ func (h *Handler) handleRequest(ctx context.Context, req *handler.Request) (*han
 		Granter:   types.SingleSigGranter(identity.ContentHash),
 		Grantee:   hctx.AuthorHash,
 		CreatedAt: createdAt,
+		Nonce:     corecap.NewNonce(),
 		ExpiresAt: expiresAt,
 	}
 	return h.mintAndReturn(hctx, keypair, identity, childData)
@@ -409,6 +410,7 @@ func (h *Handler) handleDelegate(ctx context.Context, req *handler.Request) (*ha
 		Grantee:   hctx.AuthorHash,
 		Parent:    &parentH,
 		CreatedAt: createdAt,
+		Nonce:     corecap.NewNonce(),
 		ExpiresAt: expiresAt,
 	}
 	return h.mintAndReturn(hctx, keypair, identity, childData)
@@ -797,7 +799,7 @@ func canonicalizePolicyEntry(hctx *handler.HandlerContext, entry types.Capabilit
 	// Idempotent delete of the Base58 entry. Failure is non-fatal — next
 	// match will retry the delete.
 	base58Path := PolicyPathPrefix + "/" + base58Pattern
-	_, _, _ = hctx.TreeRemove(base58Path, "capability-canonicalize")
+	_, _, _, _ = hctx.TreeRemove(base58Path, "capability-canonicalize")
 }
 
 // retainStoredChain retains, under effect, the chain configure stored for an
