@@ -24,21 +24,24 @@ import (
 	"go.entitychurch.org/entity-core-go/core/types"
 )
 
-// capScoped reports whether the request carries a caller capability, and so
-// whether a hash it names must be admitted before it is used.
+// capScoped reports whether the request is at a principal's request, and so
+// whether a hash it names must be admitted before it is used. Only the peer's
+// own act is unscoped (core -C Amendment 1), never a merely absent capability.
 func capScoped(hctx *handler.HandlerContext) bool {
-	return !hctx.CallerCapability.ContentHash.IsZero()
+	return !hctx.PeerOwnAct()
 }
 
 // historyMaxDepth bounds a walk of a prefix's version DAG.
 const historyMaxDepth = 1000
 
 // revisionRefs returns every version a prefix's history keeps a reference to:
-// its head, its branches and its tags (core -L Amendment 2 item 2; A-67
-// DRAFT 3 §12.2 G-20a-4 — the anchor is every reference, not the head alone).
-// Remote-tracking references are NOT counted, as in ext/revision admitVersion:
-// nothing validates what is written there, so counting them turns a write
-// grant into a read (go ROUTING-2026-11-20-b L-1, pending arch's ruling). The layout is EXTENSION-REVISION §3.1's,
+// its head, its branches, its tags and its remote-tracking references (core
+// -L Amendment 2 item 2; A-67 DRAFT 3 §12.2 G-20a-4 — the anchor is every
+// reference, not the head alone). A remote-tracking reference counts as in
+// ext/revision versionAnchors: client-mode fetch and pull write it only
+// after the version's whole trie was received, and a direct `put` there is
+// the administrative road (core -L Amendment 3 items 1-3). REVISION and TREE
+// read the same anchor set. The layout is EXTENSION-REVISION §3.1's,
 // mirrored from ext/revision as revisionHeadPath is.
 func revisionRefs(hctx *handler.HandlerContext, prefix string) ([]hash.Hash, error) {
 	absPrefix := resolveAbsolutePrefix(prefix, string(hctx.LocalPeerID))
@@ -48,7 +51,7 @@ func revisionRefs(hctx *handler.HandlerContext, prefix string) ([]hash.Hash, err
 	if h, ok := hctx.LocationIndex.Get(head); ok {
 		refs = append(refs, h)
 	}
-	for _, sub := range []string{"branches/", "tags/"} {
+	for _, sub := range []string{"branches/", "tags/", "remotes/"} {
 		entries, err := store.ListChecked(hctx.LocationIndex, base+sub)
 		if err != nil {
 			return nil, err

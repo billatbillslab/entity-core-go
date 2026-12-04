@@ -219,6 +219,21 @@ func (h *Handler) Handle(ctx context.Context, req *handler.Request) (*handler.Re
 
 // --- Shared helpers ---
 
+// refuseNoPrincipal is H-13 (PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-BYTE-IT-
+// NAMES-AND-A-CONFIG-DELETE-NAMES-ITS-PREFIX §3f.5 [MUST]) for an operation
+// that writes with no caller-path check of its own: one that serves no
+// principal and is not the peer's own act has no authority for its writes,
+// and refuses 403 capability_denied before the first. The handler's own
+// grant never authorizes them.
+func refuseNoPrincipal(hctx *handler.HandlerContext, op string) *handler.Response {
+	if !hctx.NoAuthority() {
+		return nil
+	}
+	resp, _ := handler.NewErrorResponse(403, "capability_denied",
+		op+": no principal, and not the peer's own act")
+	return resp
+}
+
 // checkContext validates that the handler context has required stores.
 func checkContext(hctx *handler.HandlerContext) *handler.Response {
 	if hctx == nil || hctx.Store == nil || hctx.LocationIndex == nil {
@@ -299,6 +314,12 @@ func conflictListPrefix(ph string) string {
 // Per REVISION v3.0 §3.1.1: stored at system/revision/{prefix_hash}/config.
 func configPath(ph string) string {
 	return "system/revision/" + ph + "/config"
+}
+
+// remoteListPrefix returns the location index prefix for listing the
+// remote-tracking references.
+func remoteListPrefix(ph string) string {
+	return "system/revision/" + ph + "/remotes/"
 }
 
 // remotePath returns the location index path for a remote head.
