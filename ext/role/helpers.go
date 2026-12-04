@@ -348,6 +348,13 @@ func issueRoleDerivedCap(
 	if _, err := hctx.TreeSet(capPath, capEnt.ContentHash, "role-derived-cap"); err != nil {
 		return issuedCap{}, fmt.Errorf("bind role-derived cap %s: %w", capPath, err)
 	}
+	// Core -K K3 (ROLE companion): a role-derived ROOT is recorded at mint,
+	// before it leaves; a delegated one is a child and is not.
+	if tok.Parent == nil {
+		if err := hctx.RecordIssuance(capEnt); err != nil {
+			return issuedCap{}, fmt.Errorf("role-derived cap: %w", err)
+		}
+	}
 	sigInvariantPath := kept.Path
 
 	return issuedCap{
