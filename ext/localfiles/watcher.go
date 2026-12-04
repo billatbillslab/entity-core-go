@@ -44,6 +44,12 @@ type watcher struct {
 	// Debounce buffer: relative path → latest event type.
 	pending map[string]fsEventType
 	timer   *time.Timer
+
+	// running counts the event loop and an armed debounce flush, so Stop
+	// returns only once neither can still be writing (W-25c-4). stopped
+	// refuses a flush armed after Stop.
+	running sync.WaitGroup
+	stopped bool
 }
 
 func newWatcher(root *RootMapping, debounceMs uint64, cs store.ContentStore, li store.LocationIndex, logger *log.Logger, cache *statCache) (*watcher, error) {
@@ -94,7 +100,11 @@ func (w *watcher) Start(ctx context.Context) {
 	// ingested at mount time. Future modifications come through the
 	// event loop as usual.
 	w.initialScan()
-	go w.eventLoop(wctx)
+	w.running.Add(1)
+	go func() {
+		defer w.running.Done()
+		w.eventLoop(wctx)
+	}()
 }
 
 // initialScan walks the watched root and queues an fsCreated event
@@ -130,12 +140,23 @@ func (w *watcher) initialScan() {
 	}
 }
 
-// Stop stops the watcher.
+// Stop stops the watcher and waits for it: the event loop's final flush of
+// what is pending, and any debounce flush already running, finish before Stop
+// returns. An owner may close the store once it has.
 func (w *watcher) Stop() {
+	w.mu.Lock()
+	w.stopped = true
+	if w.timer != nil && w.timer.Stop() {
+		// It will not fire; its pending paths go out in the loop's final flush.
+		w.running.Done()
+	}
+	w.timer = nil
+	w.mu.Unlock()
 	if w.cancel != nil {
 		w.cancel()
 	}
 	w.fsw.Close()
+	w.running.Wait()
 }
 
 func (w *watcher) eventLoop(ctx context.Context) {
@@ -216,11 +237,17 @@ func (w *watcher) handleFSEvent(event fsnotify.Event) {
 	}
 	w.pending[relPath] = evtType
 
-	// Reset debounce timer.
-	if w.timer != nil {
-		w.timer.Stop()
+	// Reset debounce timer. A timer stopped before it fired is uncounted
+	// here, since its flush will never run.
+	if w.stopped {
+		return
 	}
+	if w.timer != nil && w.timer.Stop() {
+		w.running.Done()
+	}
+	w.running.Add(1)
 	w.timer = time.AfterFunc(time.Duration(w.debounceMs)*time.Millisecond, func() {
+		defer w.running.Done()
 		w.flush()
 	})
 }

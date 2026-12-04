@@ -441,10 +441,12 @@ func (h *Handler) handleWatch(ctx context.Context, req *handler.Request) (*handl
 		h.mu.Lock()
 		w, ok := h.watchers[rootName]
 		if ok {
-			w.Stop()
 			delete(h.watchers, rootName)
 		}
 		h.mu.Unlock()
+		if ok {
+			w.Stop() // waits for its final flush; never under h.mu
+		}
 
 		if !ok {
 			return handler.NewErrorResponse(404, "watcher_not_found", "no active watcher for: "+rootName)
@@ -486,12 +488,13 @@ func (h *Handler) handleWatch(ctx context.Context, req *handler.Request) (*handl
 	}
 
 	h.mu.Lock()
-	// Stop existing watcher if any.
-	if old, ok := h.watchers[rootName]; ok {
-		old.Stop()
-	}
+	old, hadOld := h.watchers[rootName]
 	h.watchers[rootName] = w
 	h.mu.Unlock()
+	// Stop the one it replaces, outside h.mu: Stop waits for its final flush.
+	if hadOld {
+		old.Stop()
+	}
 
 	w.Start(ctx)
 

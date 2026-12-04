@@ -20,11 +20,17 @@ import (
 // out events from remote peers (only local tree changes should write to disk).
 func (h *Handler) StartReverseWrite(ctx context.Context, events <-chan store.TreeChangeEvent,
 	cs store.ContentStore, li store.LocationIndex, localPeerID string) {
+	ctx, cancel := context.WithCancel(ctx)
 	h.mu.Lock()
 	h.localNS = localPeerID
+	h.stopReverse = cancel
 	h.mu.Unlock()
 
-	go h.reverseWriteLoop(ctx, events, cs, li)
+	h.reversing.Add(1)
+	go func() {
+		defer h.reversing.Done()
+		h.reverseWriteLoop(ctx, events, cs, li)
+	}()
 }
 
 // reverseWriteLoop processes tree change events.
