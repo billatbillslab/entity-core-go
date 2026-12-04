@@ -5,7 +5,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -38,7 +37,7 @@ type watcher struct {
 	li         store.LocationIndex
 	logger     *log.Logger
 	cancel     context.CancelFunc
-	bgCtx      *store.MutationContext // background context for watcher writes
+	bgCtx      *store.MutationContext // background context for watcher writes; each write takes a copy (writeCtx)
 	cache      *statCache             // L7 fast-path; shared with handler
 
 	// Debounce buffer: relative path → latest event type.
@@ -50,6 +49,12 @@ type watcher struct {
 	// refuses a flush armed after Stop.
 	running sync.WaitGroup
 	stopped bool
+
+	// flushMu runs one flush at a time. The event loop's final flush (on
+	// cancel or Stop) and a debounce flush already fired would otherwise
+	// overlap: both write through the store's cascade, and one path's writes
+	// could land out of order (W-02b-1).
+	flushMu sync.Mutex
 }
 
 func newWatcher(root *RootMapping, debounceMs uint64, cs store.ContentStore, li store.LocationIndex, logger *log.Logger, cache *statCache) (*watcher, error) {
@@ -272,6 +277,8 @@ func coalesce(prev, next fsEventType) fsEventType {
 
 // flush processes all pending events.
 func (w *watcher) flush() {
+	w.flushMu.Lock()
+	defer w.flushMu.Unlock()
 	w.mu.Lock()
 	pending := w.pending
 	w.pending = make(map[string]fsEventType)
@@ -283,7 +290,7 @@ func (w *watcher) flush() {
 
 		if evtType == fsDeleted {
 			if cw, ok := w.li.(store.ContextualWriter); ok && w.bgCtx != nil {
-				cw.RemoveWithContext(treePath, w.bgCtx)
+				cw.RemoveWithContext(treePath, w.writeCtx())
 			} else {
 				w.li.Remove(treePath)
 			}
@@ -325,20 +332,24 @@ func (w *watcher) flush() {
 			continue
 		}
 
-		// L7 §10.2 fast path: if the cache holds a fresh blob_hash for
-		// this path whose stat matches disk, we already ingested the
-		// content the last time we saw it. Skip the read + chunk + put;
-		// reuse the cached hash to construct the file entity below.
-		// Common case for spurious notification storms (touch, attr
-		// change, large directory recursion) — cuts the ingest cost
-		// from "full FastCDC pass + blob/chunk put" to "single stat".
-		// Watcher ingests at the local default chunk_size (no incoming
-		// blob to consult); cache lookup is keyed by that chunk_size
-		// per Amendment 3 §5.5.
+		// L-2 (v1.6 DRAFT 4 §11a, APP-CONVENTION-FILES F-3): bytes that hash,
+		// under the bound blob's own chunking, to the record already bound
+		// here are not a write. This is what stops a reverse write's own disk
+		// write, a touch or a rescan from minting a new record that would sync
+		// back to every replica.
+		if unchangedOnDisk(w.cache, w.cs, w.li, treePath, fsPath) {
+			continue
+		}
+
+		// L7 §10.2 fast path: a fresh stat-cache entry at the local default
+		// chunking skips the read + chunk + put. Common for notification
+		// storms on a file whose record this mount has not bound yet.
 		var blobHash hash.Hash
 		if w.cache != nil {
-			if bh, ok := w.cache.Lookup(fsPath, info, types.DefaultChunkSize); ok {
-				blobHash = bh
+			if bh, ok := w.cache.Lookup(fsPath, info, types.ChunkingFastCDC, types.DefaultChunkSize); ok {
+				if _, held := w.cs.Get(bh); held {
+					blobHash = bh
+				}
 			}
 		}
 		if blobHash.IsZero() {
@@ -370,18 +381,19 @@ func (w *watcher) flush() {
 			}
 			blobHash = bh
 			if w.cache != nil {
-				w.cache.Update(fsPath, info, blobHash, types.DefaultChunkSize)
+				w.cache.Update(fsPath, info, blobHash, types.ChunkingFastCDC, types.DefaultChunkSize)
 			}
 		}
 
-		relativePath := strings.TrimPrefix(treePath, w.root.Prefix)
-		modTime := uint64(info.ModTime().UnixMilli())
-		fileData := FileData{
-			Path:       relativePath,
-			Size:       uint64(info.Size()),
-			ModifiedAt: &modTime,
+		// L-1: the bound record is app/files/file. These bytes are new at
+		// this path and nobody declared a writer's time, so the disk's
+		// modification time is the declaration, taken once, here. No media
+		// type: an extension guess is a host's display-time inference and
+		// never goes into a record that travels (F-2).
+		fileData := AppFileData{
 			Content:    blobHash,
-			MediaType:  guessMediaType(relativePath),
+			Size:       uint64(info.Size()),
+			ModifiedAt: diskModifiedAt(info),
 		}
 		fileEntity, err := fileData.ToEntity()
 		if err != nil {
@@ -395,7 +407,7 @@ func (w *watcher) flush() {
 		}
 		var setErr error
 		if cw, ok := w.li.(store.ContextualWriter); ok && w.bgCtx != nil {
-			_, setErr = cw.SetWithContext(treePath, fh, w.bgCtx)
+			_, setErr = cw.SetWithContext(treePath, fh, w.writeCtx())
 		} else {
 			setErr = w.li.Set(treePath, fh)
 		}
@@ -408,6 +420,15 @@ func (w *watcher) flush() {
 			continue
 		}
 	}
+}
+
+// writeCtx is a fresh copy of the watcher's mutation context for one write.
+// A cascade consumer writes into the context it is handed (the clock hook sets
+// Clock for history, later in the same cascade); a copy keeps that state to
+// the one write's cascade, never carried into the next write's (W-02b-1).
+func (w *watcher) writeCtx() *store.MutationContext {
+	c := *w.bgCtx
+	return &c
 }
 
 func (w *watcher) logf(format string, args ...any) {
