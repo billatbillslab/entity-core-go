@@ -35,6 +35,8 @@ func (e *Engine) HandleSubscribe(ctx context.Context, req *handler.Request) (*ha
 			"subscribe: no principal, and not the peer's own act")
 	}
 
+	e.noteLocalPeer(hctx.LocalPeerID)
+
 	// Decode subscribe request params.
 	var subReq types.SubscriptionRequestData
 	if len(req.Params.Data) > 0 {
@@ -91,6 +93,25 @@ func (e *Engine) HandleSubscribe(ctx context.Context, req *handler.Request) (*ha
 		return handler.NewErrorResponse(403, "embedded_cap_unauthorized",
 			"subscriber identity not in deliver_token authority chain")
 	}
+	// Deliver-token DRAFT 2 §2 (provenance, core §1.4 PD-2), for a local
+	// delivery uri: this peer minted the token for this peer. Its chain
+	// verifies to a single-sig root this peer granted, and its leaf grantee is
+	// this peer. Until DRAFT 2 only the token's own scopes were read, so a
+	// remote subscriber could name an inbox on THIS peer under a token it
+	// minted itself, and every notification was written there under this
+	// peer's authority, advancing the continuation bound there (§2.4).
+	//
+	// It runs after SB1, whose codes the frozen check set pins, and only for
+	// a local uri: a remote delivery is refused at send unless its token is
+	// rooted at the inbox's peer (DispatchLocalEnvelopePresenting), and moving
+	// that refusal to subscribe moves a frozen row. Both go to the next check
+	// set (go ROUTING-2026-11-24-a).
+	if capability.ExtractPeer(subReq.DeliverTo.URI, hctx.LocalPeerID) == hctx.LocalPeerID {
+		if resp := deliverTokenProvenanceRefusal(hctx, deliverTokenEntity, subReq.DeliverTo.URI); resp != nil {
+			return resp, nil
+		}
+	}
+
 	// The chain is kept below, once the subscription is accepted
 	// (KeepCapability).
 
@@ -532,6 +553,100 @@ func decideDisclosure(callerCap entity.Entity, cs store.ContentStore, serveBound
 	return types.SubscriptionDisclosureEvent
 }
 
+// deliverTokenProvenanceRefusal is the subscribe-time provenance check of the
+// deliver-token proposal, DRAFT 2 §2: nil when tok is a credential the peer
+// deliverURI names minted for this peer (capability.MintedFor), else 403
+// deliver_token_insufficient. It judges no coverage, expiry or revocation:
+// those are the inbox peer's, on each arrival, and for a local uri that is
+// this peer's dispatch chain (§2.4, MakeDeliveryFunc).
+//
+// The chain is read from what the request carried and, for links this peer
+// already holds (a local principal's root, which this peer issued), from the
+// store.
+func deliverTokenProvenanceRefusal(hctx *handler.HandlerContext, tok entity.Entity, deliverURI string) *handler.Response {
+	inboxPeer := capability.ExtractPeer(deliverURI, hctx.LocalPeerID)
+	included := make(map[hash.Hash]entity.Entity, len(hctx.Included)+4)
+	for h, e := range hctx.Included {
+		if e.ContentHash == h {
+			included[h] = e
+		}
+	}
+	if bundle, err := capability.CollectChainBundle(tok, hctx.Store, hctx.LocationIndex); err == nil {
+		for h, e := range bundle {
+			if _, carried := included[h]; !carried {
+				included[h] = e
+			}
+		}
+	}
+	if id, ok := hctx.Store.Get(hctx.LocalIdentityHash); ok {
+		included[hctx.LocalIdentityHash] = id
+	}
+	included[tok.ContentHash] = tok
+	if !capability.MintedFor(tok, included, inboxPeer, hctx.LocalIdentityHash) {
+		r, _ := handler.NewErrorResponse(403, "deliver_token_insufficient",
+			"deliver_token is not one the delivery uri's peer ("+string(inboxPeer)+") minted for this peer: its chain must verify to a single-signature root that peer granted, with this peer as leaf grantee")
+		return r
+	}
+	// For a local inbox, the authority this peer issued — the chain's root,
+	// whose granter is this peer, so whose bare paths are this peer's — must
+	// itself cover the delivery: receive at the inbox's canonical path. The
+	// leaf's own coverage is read by validateDeliveryTokenScope as the uri is
+	// spelled, and a leaf granted by another principal names its patterns in
+	// THAT principal's frame (§5.5a): a root granting S /S/system/inbox/*, a
+	// leaf naming system/inbox/Y, and deliver_to naming this peer's
+	// system/inbox/Y passed the spelling and the attenuation, and delivered
+	// into an inbox this peer never authorized S to reach. (DRAFT 2 §2.4's
+	// arrival check is the general form; it is held for the next check set.)
+	if inboxPeer == hctx.LocalPeerID {
+		chain, err := capability.CollectAuthorityChain(tok, capability.IncludedResolver(included))
+		if err != nil || len(chain) == 0 {
+			r, _ := handler.NewErrorResponse(403, "deliver_token_insufficient", "deliver_token chain does not resolve")
+			return r
+		}
+		rootData, err := types.CapabilityTokenDataFromEntity(chain[len(chain)-1])
+		bare := entity.ExtractHandlerPath(deliverURI)
+		if err != nil || !localRootCovers(rootData, hctx.LocalPeerID, bare, "receive") {
+			r, _ := handler.NewErrorResponse(403, "deliver_token_insufficient",
+				"the authority this peer issued at the deliver_token's root does not cover receive at /"+string(hctx.LocalPeerID)+"/"+bare)
+			return r
+		}
+	}
+	return nil
+}
+
+// localRootCovers reports whether a root this peer granted covers op on the
+// inbox at bare, this peer's path. The root's granter is this peer, so a bare
+// pattern in it, its absolute form and its entity:// form name one path; an
+// entry covers the delivery when it includes any spelling and excludes none.
+func localRootCovers(root types.CapabilityTokenData, local crypto.PeerID, bare, op string) bool {
+	spellings := []string{bare, "/" + string(local) + "/" + bare, entity.Scheme + string(local) + "/" + bare}
+	anySpelling := func(f func(string) bool) bool {
+		for _, v := range spellings {
+			if f(v) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, grant := range root.Grants {
+		if !capability.GrantReadable(grant) {
+			continue
+		}
+		if !scopeIncludes(grant.Handlers, "system/inbox") || scopeExcludes(grant.Handlers, "system/inbox") {
+			continue
+		}
+		if !anySpelling(func(v string) bool { return scopeIncludes(grant.Resources, v) }) ||
+			anySpelling(func(v string) bool { return scopeExcludes(grant.Resources, v) }) {
+			continue
+		}
+		if !scopeIncludes(grant.Operations, op) || scopeExcludes(grant.Operations, op) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // validateDeliveryTokenScope checks whether the capability token grants access
 // to the specified delivery URI and operation.
 func validateDeliveryTokenScope(capData types.CapabilityTokenData, deliverURI, deliverOp string) bool {
@@ -550,15 +665,23 @@ func validateDeliveryTokenScope(capData types.CapabilityTokenData, deliverURI, d
 			continue
 		}
 		// Check handler scope includes system/inbox/*.
-		if !scopeIncludes(grant.Handlers, "system/inbox") {
+		if !scopeIncludes(grant.Handlers, "system/inbox") || scopeExcludes(grant.Handlers, "system/inbox") {
 			continue
 		}
 		// Check resource scope includes the delivery path.
 		if !scopeIncludes(grant.Resources, deliverPath) && !scopeIncludes(grant.Resources, deliverURI) && !scopeIncludes(grant.Resources, deliverAbs) {
 			continue
 		}
+		// An entry excluding the delivery path, in any spelling, does not
+		// cover it. Until 2026-11-24 excludes were never read here, and a
+		// local delivery is dispatched under the subscription handler's own
+		// grant, so a token whose grant excluded inbox Y still delivered into
+		// Y (fail-open on the exclude; the rest of DRAFT 2 §2.4 is held).
+		if scopeExcludes(grant.Resources, deliverPath) || scopeExcludes(grant.Resources, deliverURI) || scopeExcludes(grant.Resources, deliverAbs) {
+			continue
+		}
 		// Check operation scope includes the delivery operation.
-		if !scopeIncludes(grant.Operations, deliverOp) {
+		if !scopeIncludes(grant.Operations, deliverOp) || scopeExcludes(grant.Operations, deliverOp) {
 			continue
 		}
 		return true
@@ -580,6 +703,12 @@ func qualifyPattern(target, localPeerID string) string {
 		return target // already absolute
 	}
 	return "/" + localPeerID + "/" + target
+}
+
+// scopeExcludes reports whether one of scope's exclude entries covers value,
+// read by scopeIncludes' own matching.
+func scopeExcludes(scope types.CapabilityScope, value string) bool {
+	return len(scope.Exclude) > 0 && scopeIncludes(types.CapabilityScope{Include: scope.Exclude}, value)
 }
 
 // scopeIncludes checks if a scope covers the given value.
