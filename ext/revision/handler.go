@@ -57,7 +57,9 @@ func (h *Handler) lockPrefixForApply(prefix string) func() {
 	if h.av == nil {
 		return func() {}
 	}
-	return h.av.LockPrefix(prefix)
+	// A transcription (checkout) holds the prefix as one: auto-version skips
+	// its own writes there, which it would otherwise block on this lock.
+	return h.av.BeginTranscription(prefix)
 }
 
 func (h *Handler) Name() string { return "revision" }

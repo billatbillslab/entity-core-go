@@ -11,7 +11,9 @@ import (
 	"go.entitychurch.org/entity-core-go/core/types"
 )
 
-// handleFetch implements the fetch operation per EXTENSION-REVISION v2.1 §4.4.6.
+// handleFetch implements the fetch operation per EXTENSION-REVISION v2.1 §4.4.6:
+// the RESPONDER half, which writes nothing. With `remote` set, fetch is the
+// follower half instead (handleFetchClient).
 // Returns version entries + root trie nodes.
 func (h *Handler) handleFetch(ctx context.Context, req *handler.Request) (*handler.Response, error) {
 	hctx := req.Context
@@ -31,10 +33,21 @@ func (h *Handler) handleFetch(ctx context.Context, req *handler.Request) (*handl
 		resp, _ := handler.NewErrorResponse(400, "invalid_params", "prefix is required")
 		return resp, nil
 	}
+	// `remote` set: the follower half, which receives and writes the
+	// remote-tracking reference (handleFetchClient, pull.go).
+	if params.Remote != "" {
+		return h.handleFetchClient(ctx, hctx, params)
+	}
 	params.Prefix = resolvePrefix(params.Prefix, string(hctx.LocalPeerID))
 	ph := PrefixHash(params.Prefix)
 
 	if resp := hctx.CheckCallerPath("fetch", params.Prefix); resp != nil {
+		return resp, nil
+	}
+
+	// H-11 item 3: an apply left unfinished at this prefix completes before
+	// the prefix is served.
+	if resp := h.settlePrefix(hctx, params.Prefix); resp != nil {
 		return resp, nil
 	}
 
@@ -125,8 +138,15 @@ func (h *Handler) handleFetchEntities(ctx context.Context, req *handler.Request)
 		return resp, nil
 	}
 
-	// Validate: collect all hashes in the trie to verify requested hashes belong.
-	validHashes := collectTrieHashes(hctx, params.Snapshot)
+	// The snapshot is admitted first (A-67 §12.3, the fetch-entities row): the
+	// root of a version reachable from a reference of this prefix's history,
+	// which the principal may read. An inadmissible snapshot answers exactly
+	// as a snapshot not held — every requested hash missing. Only then is
+	// membership checked against its trie.
+	validHashes := map[hash.Hash]bool{}
+	if rootAdmitted(hctx, params.Prefix, PrefixHash(params.Prefix), params.Snapshot) {
+		validHashes = collectTrieHashes(hctx, params.Snapshot)
+	}
 
 	var found []hash.Hash
 	var missing []hash.Hash
@@ -215,6 +235,12 @@ func (h *Handler) handlePush(ctx context.Context, req *handler.Request) (*handle
 	ph := PrefixHash(params.Prefix)
 
 	if resp := hctx.CheckCallerPath("push", params.Prefix); resp != nil {
+		return resp, nil
+	}
+
+	// H-11 item 3: an apply left unfinished at this prefix completes before
+	// the prefix is served.
+	if resp := h.settlePrefix(hctx, params.Prefix); resp != nil {
 		return resp, nil
 	}
 
