@@ -54,14 +54,24 @@ func (e *Engine) HandleSubscribe(ctx context.Context, req *handler.Request) (*ha
 		return handler.NewErrorResponse(400, "missing_deliver_token", "deliver_token entity not in included")
 	}
 
-	// Validate delivery token grants delivery to the delivery URI.
-	capData, err := types.CapabilityTokenDataFromEntity(deliverTokenEntity)
-	if err != nil {
+	// The token decodes as a capability. Whether it covers the delivery is
+	// not judged here: that is the inbox's peer's, on each arrival
+	// (deliver-token DRAFT 2 §2, §3.1's MUST NOT). Until DRAFT 2 a
+	// subscribe-time check compared the token's resources as written, and so
+	// refused a token naming the inbox in its own peer's frame (§5.5a).
+	if _, err := types.CapabilityTokenDataFromEntity(deliverTokenEntity); err != nil {
 		return handler.NewErrorResponse(400, "invalid_deliver_token", "could not decode delivery token: "+err.Error())
 	}
-	if !validateDeliveryTokenScope(capData, subReq.DeliverTo.URI, subReq.DeliverTo.Operation) {
-		return handler.NewErrorResponse(403, "deliver_token_insufficient",
-			"delivery token does not grant access to delivery URI")
+
+	// Deliver-token DRAFT 2 §2 (provenance, core §1.4 PD-2): the inbox's peer
+	// minted this token for this peer. Its chain verifies to a single-sig
+	// root whose granter is the peer the delivery uri names — this peer, for
+	// a local uri — and its leaf grantee is this peer. Until DRAFT 2 only the
+	// token's own scopes were read here, so a remote subscriber could name an
+	// inbox on THIS peer under a token it minted itself, and every
+	// notification was written there under this peer's authority (§2.4).
+	if resp := deliverTokenProvenanceRefusal(hctx, deliverTokenEntity, subReq.DeliverTo.URI); resp != nil {
+		return resp, nil
 	}
 
 	// SB1: R1 chain-root check on the embedded deliver_token via the unified
@@ -93,25 +103,6 @@ func (e *Engine) HandleSubscribe(ctx context.Context, req *handler.Request) (*ha
 		return handler.NewErrorResponse(403, "embedded_cap_unauthorized",
 			"subscriber identity not in deliver_token authority chain")
 	}
-	// Deliver-token DRAFT 2 §2 (provenance, core §1.4 PD-2), for a local
-	// delivery uri: this peer minted the token for this peer. Its chain
-	// verifies to a single-sig root this peer granted, and its leaf grantee is
-	// this peer. Until DRAFT 2 only the token's own scopes were read, so a
-	// remote subscriber could name an inbox on THIS peer under a token it
-	// minted itself, and every notification was written there under this
-	// peer's authority, advancing the continuation bound there (§2.4).
-	//
-	// It runs after SB1, whose codes the frozen check set pins, and only for
-	// a local uri: a remote delivery is refused at send unless its token is
-	// rooted at the inbox's peer (DispatchLocalEnvelopePresenting), and moving
-	// that refusal to subscribe moves a frozen row. Both go to the next check
-	// set (go ROUTING-2026-11-24-a).
-	if capability.ExtractPeer(subReq.DeliverTo.URI, hctx.LocalPeerID) == hctx.LocalPeerID {
-		if resp := deliverTokenProvenanceRefusal(hctx, deliverTokenEntity, subReq.DeliverTo.URI); resp != nil {
-			return resp, nil
-		}
-	}
-
 	// The chain is kept below, once the subscription is accepted
 	// (KeepCapability).
 
@@ -222,7 +213,7 @@ func (e *Engine) HandleSubscribe(ctx context.Context, req *handler.Request) (*ha
 		Pattern:              pattern,
 		Events:               events,
 		DeliverURI:           subReq.DeliverTo.URI,
-		DeliverOperation:     subReq.DeliverTo.Operation,
+		DeliverOperation:     subReq.DeliverTo.EffectiveOperation(),
 		SubscriberIdentity:   hctx.AuthorHash,
 		DeliverToken:         deliverTokenEntity.ContentHash,
 		CreatedAt:            now,
@@ -587,106 +578,7 @@ func deliverTokenProvenanceRefusal(hctx *handler.HandlerContext, tok entity.Enti
 			"deliver_token is not one the delivery uri's peer ("+string(inboxPeer)+") minted for this peer: its chain must verify to a single-signature root that peer granted, with this peer as leaf grantee")
 		return r
 	}
-	// For a local inbox, the authority this peer issued — the chain's root,
-	// whose granter is this peer, so whose bare paths are this peer's — must
-	// itself cover the delivery: receive at the inbox's canonical path. The
-	// leaf's own coverage is read by validateDeliveryTokenScope as the uri is
-	// spelled, and a leaf granted by another principal names its patterns in
-	// THAT principal's frame (§5.5a): a root granting S /S/system/inbox/*, a
-	// leaf naming system/inbox/Y, and deliver_to naming this peer's
-	// system/inbox/Y passed the spelling and the attenuation, and delivered
-	// into an inbox this peer never authorized S to reach. (DRAFT 2 §2.4's
-	// arrival check is the general form; it is held for the next check set.)
-	if inboxPeer == hctx.LocalPeerID {
-		chain, err := capability.CollectAuthorityChain(tok, capability.IncludedResolver(included))
-		if err != nil || len(chain) == 0 {
-			r, _ := handler.NewErrorResponse(403, "deliver_token_insufficient", "deliver_token chain does not resolve")
-			return r
-		}
-		rootData, err := types.CapabilityTokenDataFromEntity(chain[len(chain)-1])
-		bare := entity.ExtractHandlerPath(deliverURI)
-		if err != nil || !localRootCovers(rootData, hctx.LocalPeerID, bare, "receive") {
-			r, _ := handler.NewErrorResponse(403, "deliver_token_insufficient",
-				"the authority this peer issued at the deliver_token's root does not cover receive at /"+string(hctx.LocalPeerID)+"/"+bare)
-			return r
-		}
-	}
 	return nil
-}
-
-// localRootCovers reports whether a root this peer granted covers op on the
-// inbox at bare, this peer's path. The root's granter is this peer, so a bare
-// pattern in it, its absolute form and its entity:// form name one path; an
-// entry covers the delivery when it includes any spelling and excludes none.
-func localRootCovers(root types.CapabilityTokenData, local crypto.PeerID, bare, op string) bool {
-	spellings := []string{bare, "/" + string(local) + "/" + bare, entity.Scheme + string(local) + "/" + bare}
-	anySpelling := func(f func(string) bool) bool {
-		for _, v := range spellings {
-			if f(v) {
-				return true
-			}
-		}
-		return false
-	}
-	for _, grant := range root.Grants {
-		if !capability.GrantReadable(grant) {
-			continue
-		}
-		if !scopeIncludes(grant.Handlers, "system/inbox") || scopeExcludes(grant.Handlers, "system/inbox") {
-			continue
-		}
-		if !anySpelling(func(v string) bool { return scopeIncludes(grant.Resources, v) }) ||
-			anySpelling(func(v string) bool { return scopeExcludes(grant.Resources, v) }) {
-			continue
-		}
-		if !scopeIncludes(grant.Operations, op) || scopeExcludes(grant.Operations, op) {
-			continue
-		}
-		return true
-	}
-	return false
-}
-
-// validateDeliveryTokenScope checks whether the capability token grants access
-// to the specified delivery URI and operation.
-func validateDeliveryTokenScope(capData types.CapabilityTokenData, deliverURI, deliverOp string) bool {
-	// Normalize URI to bare path for scope comparison.
-	// "entity://peerA/system/inbox/test" → "system/inbox/test"
-	deliverPath := entity.ExtractHandlerPath(deliverURI)
-	// Core §5.4's canonicalize reads entity://{p}/x as /{p}/x (0.8.3.30), so
-	// a token naming the inbox by its absolute path names the same inbox as
-	// one naming its URI. Until 2026-11-16 this compared strings and refused
-	// the absolute form.
-	deliverAbs := entity.NormalizePath(deliverURI)
-
-	for _, grant := range capData.Grants {
-		// §5.2 grant_readable (0.8.3.24): an unreadable grant satisfies nothing.
-		if !capability.GrantReadable(grant) {
-			continue
-		}
-		// Check handler scope includes system/inbox/*.
-		if !scopeIncludes(grant.Handlers, "system/inbox") || scopeExcludes(grant.Handlers, "system/inbox") {
-			continue
-		}
-		// Check resource scope includes the delivery path.
-		if !scopeIncludes(grant.Resources, deliverPath) && !scopeIncludes(grant.Resources, deliverURI) && !scopeIncludes(grant.Resources, deliverAbs) {
-			continue
-		}
-		// An entry excluding the delivery path, in any spelling, does not
-		// cover it. Until 2026-11-24 excludes were never read here, and a
-		// local delivery is dispatched under the subscription handler's own
-		// grant, so a token whose grant excluded inbox Y still delivered into
-		// Y (fail-open on the exclude; the rest of DRAFT 2 §2.4 is held).
-		if scopeExcludes(grant.Resources, deliverPath) || scopeExcludes(grant.Resources, deliverURI) || scopeExcludes(grant.Resources, deliverAbs) {
-			continue
-		}
-		// Check operation scope includes the delivery operation.
-		if !scopeIncludes(grant.Operations, deliverOp) || scopeExcludes(grant.Operations, deliverOp) {
-			continue
-		}
-		return true
-	}
-	return false
 }
 
 // qualifyPattern turns a resource target into an absolute path pattern.
@@ -703,38 +595,4 @@ func qualifyPattern(target, localPeerID string) string {
 		return target // already absolute
 	}
 	return "/" + localPeerID + "/" + target
-}
-
-// scopeExcludes reports whether one of scope's exclude entries covers value,
-// read by scopeIncludes' own matching.
-func scopeExcludes(scope types.CapabilityScope, value string) bool {
-	return len(scope.Exclude) > 0 && scopeIncludes(types.CapabilityScope{Include: scope.Exclude}, value)
-}
-
-// scopeIncludes checks if a scope covers the given value.
-func scopeIncludes(scope types.CapabilityScope, value string) bool {
-	for _, inc := range scope.Include {
-		if inc == "*" || inc == value {
-			return true
-		}
-		// The peer wildcard (§5.4): "/*/system/inbox/*" covers every peer's
-		// inbox. Compared as characters it covered none, and a legitimate
-		// subscription was refused (-M, fail-closed side).
-		if strings.HasPrefix(inc, "/*/") && capability.MatchesPattern(value, inc) {
-			return true
-		}
-		// Subtree wildcard: "system/inbox/*" matches "system/inbox" and
-		// "system/inbox/anything".
-		if len(inc) > 1 && inc[len(inc)-1] == '*' {
-			prefix := inc[:len(inc)-1] // e.g. "system/inbox/"
-			base := strings.TrimSuffix(prefix, "/")
-			if value == base {
-				return true
-			}
-			if strings.HasPrefix(value, prefix) {
-				return true
-			}
-		}
-	}
-	return false
 }
