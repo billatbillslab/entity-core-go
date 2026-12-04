@@ -29,13 +29,13 @@ func (h *Handler) handleRead(ctx context.Context, req *handler.Request) (*handle
 	}
 
 	h.mu.Lock()
-	root := h.findRootMapping(treePath)
+	root := h.findRootMapping(treePath, string(hctx.LocalPeerID))
 	h.mu.Unlock()
 	if root == nil {
 		return handler.NewErrorResponse(404, "no_root_mapping", "no root mapping for path: "+treePath)
 	}
 
-	fsPath, relativePath, err := resolveFSPath(root, treePath)
+	fsPath, relativePath, err := resolveFSPath(root, string(hctx.LocalPeerID), treePath)
 	if err != nil {
 		return handler.NewErrorResponse(403, "path_traversal_rejected", err.Error())
 	}
@@ -87,12 +87,14 @@ func (h *Handler) handleRead(ctx context.Context, req *handler.Request) (*handle
 		return handler.NewErrorResponse(500, "internal_error", "create file entity: "+err.Error())
 	}
 
-	fh, err := hctx.Store.Put(fileEntity)
-	if err != nil {
-		return handler.NewErrorResponse(500, "internal_error", "store file entity: "+err.Error())
-	}
-	if _, err := hctx.TreeSet(treePath, fh, "read"); err != nil {
-		return handler.NewErrorResponse(500, "storage_error", "bind file entity: "+err.Error())
+	// L-1: the result above is local/files/file and is never bound; the
+	// path binds app/files/file. L-2: bytes the bound record already names
+	// are not a write, so a read of an unchanged file binds nothing.
+	if !unchangedBytes(store.DurableContent(hctx.Store), store.DurableIndex(hctx.LocationIndex), treePath, rawBytes, blobHash) {
+		rec := AppFileData{Content: blobHash, Size: uint64(info.Size()), ModifiedAt: diskModifiedAt(info)}
+		if err := bindFileRecord(hctx, treePath, rec, "read"); err != nil {
+			return handler.NewErrorResponse(500, "storage_error", "bind file record: "+err.Error())
+		}
 	}
 
 	// DOMAIN-LOCAL-FILES v1.3 §10.5 V3 — when the root is configured with
@@ -144,7 +146,7 @@ func (h *Handler) handleWrite(ctx context.Context, req *handler.Request) (*handl
 	}
 
 	h.mu.Lock()
-	root := h.findRootMapping(treePath)
+	root := h.findRootMapping(treePath, string(hctx.LocalPeerID))
 	h.mu.Unlock()
 	if root == nil {
 		return handler.NewErrorResponse(404, "no_root_mapping", "no root mapping for path: "+treePath)
@@ -153,7 +155,7 @@ func (h *Handler) handleWrite(ctx context.Context, req *handler.Request) (*handl
 		return handler.NewErrorResponse(403, "read_only_root", "root mapping is read-only")
 	}
 
-	fsPath, relativePath, err := resolveFSPath(root, treePath)
+	fsPath, relativePath, err := resolveFSPath(root, string(hctx.LocalPeerID), treePath)
 	if err != nil {
 		return handler.NewErrorResponse(403, "path_traversal_rejected", err.Error())
 	}
@@ -262,12 +264,18 @@ func (h *Handler) handleWrite(ctx context.Context, req *handler.Request) (*handl
 		return handler.NewErrorResponse(500, "internal_error", "create file entity: "+err.Error())
 	}
 
-	fh, err := hctx.Store.Put(fileEntity)
-	if err != nil {
-		return handler.NewErrorResponse(500, "internal_error", "store file entity: "+err.Error())
+	// L-1 / L-2, as at read: the path binds app/files/file unless the bytes
+	// are the ones its record already names (an app saving without a
+	// change). The record's media type is the caller's declaration or
+	// nothing; the result's may be a guess, because the result is not bound.
+	if info != nil {
+		h.statCache.Update(fsPath, info, blobHash, blobChunking(blobEnt), blobChunkSize(blobEnt))
 	}
-	if _, err := hctx.TreeSet(treePath, fh, "write"); err != nil {
-		return handler.NewErrorResponse(500, "storage_error", "bind file entity: "+err.Error())
+	if !unchangedOnDisk(h.statCache, store.DurableContent(hctx.Store), store.DurableIndex(hctx.LocationIndex), treePath, fsPath) {
+		rec := AppFileData{Content: blobHash, Size: size, MediaType: declaredMediaType(params.MediaType), ModifiedAt: modTime}
+		if err := bindFileRecord(hctx, treePath, rec, "write"); err != nil {
+			return handler.NewErrorResponse(500, "storage_error", "bind file record: "+err.Error())
+		}
 	}
 
 	// §4.3 inline-include: blob always, chunks when small. Bytes-mode
@@ -303,13 +311,13 @@ func (h *Handler) handleList(ctx context.Context, req *handler.Request) (*handle
 	}
 
 	h.mu.Lock()
-	root := h.findRootMapping(treePath)
+	root := h.findRootMapping(treePath, string(hctx.LocalPeerID))
 	h.mu.Unlock()
 	if root == nil {
 		return handler.NewErrorResponse(404, "no_root_mapping", "no root mapping for path: "+treePath)
 	}
 
-	fsPath, relativePath, err := resolveFSPath(root, treePath)
+	fsPath, relativePath, err := resolveFSPath(root, string(hctx.LocalPeerID), treePath)
 	if err != nil {
 		return handler.NewErrorResponse(403, "path_traversal_rejected", err.Error())
 	}
@@ -376,7 +384,7 @@ func (h *Handler) handleDelete(ctx context.Context, req *handler.Request) (*hand
 	}
 
 	h.mu.Lock()
-	root := h.findRootMapping(treePath)
+	root := h.findRootMapping(treePath, string(hctx.LocalPeerID))
 	h.mu.Unlock()
 	if root == nil {
 		return handler.NewErrorResponse(404, "no_root_mapping", "no root mapping for path: "+treePath)
@@ -385,7 +393,7 @@ func (h *Handler) handleDelete(ctx context.Context, req *handler.Request) (*hand
 		return handler.NewErrorResponse(403, "read_only_root", "root mapping is read-only")
 	}
 
-	fsPath, relativePath, err := resolveFSPath(root, treePath)
+	fsPath, relativePath, err := resolveFSPath(root, string(hctx.LocalPeerID), treePath)
 	if err != nil {
 		return handler.NewErrorResponse(403, "path_traversal_rejected", err.Error())
 	}
@@ -545,6 +553,32 @@ func guessMediaType(path string) *string {
 		return nil
 	}
 	return &mt
+}
+
+// declaredMediaType is a caller's media type, or nothing.
+func declaredMediaType(supplied *string) *string {
+	if supplied != nil && *supplied != "" {
+		return supplied
+	}
+	return nil
+}
+
+// blobChunking and blobChunkSize read a blob entity's declared chunking,
+// falling back to the local default for an entity that does not decode.
+func blobChunking(e entity.Entity) uint64 {
+	var bd types.ContentBlobData
+	if ecf.Decode(e.Data, &bd) != nil {
+		return types.ChunkingFastCDC
+	}
+	return bd.Chunking
+}
+
+func blobChunkSize(e entity.Entity) uint64 {
+	var bd types.ContentBlobData
+	if ecf.Decode(e.Data, &bd) != nil || bd.ChunkSize == 0 {
+		return types.DefaultChunkSize
+	}
+	return bd.ChunkSize
 }
 
 // pickMediaType prefers the caller-supplied media type, falling back to
